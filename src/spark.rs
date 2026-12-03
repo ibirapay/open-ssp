@@ -23,7 +23,11 @@ use ::spark::{
     },
     session_store::InMemorySessionStore,
     signer::SparkSigner as CoreSparkSigner,
-    tree::{select_leaves_by_exact_amounts, LeafLike, TreeNode, TreeNodeStatus, TreeServiceError},
+    signer::{SecretSource, Signer as _},
+    tree::{
+        select_leaves_by_exact_amounts, LeafLike, TreeNode, TreeNodeId, TreeNodeStatus,
+        TreeServiceError,
+    },
     utils::htlc_transactions::create_htlc_taproot_address,
 };
 use bip39::{Language, Mnemonic};
@@ -94,10 +98,19 @@ pub struct LightningReceiveSwap {
     pub preimage: String,
 }
 
+/// One claimed leaf: the node id the operator assigned, and the leaf whose key it is keyed by.
+#[derive(Debug, Clone)]
+pub struct ClaimedDepositLeaf {
+    pub leaf_id: String,
+    pub held_under_leaf_id: String,
+    pub value: u64,
+}
+
 pub struct SparkService {
     wallet: Arc<SparkWallet>,
     identity_secret: bitcoin::secp256k1::SecretKey,
     raw_signer: Arc<DefaultSigner>,
+    signing_adapter: Arc<SparkSignerAdapter>,
     network: Network,
     identity: spark_wallet::PublicKey,
     operator_pool: Arc<OperatorPool>,
@@ -236,8 +249,9 @@ impl SparkService {
         let identity_secret = ::spark::signer::identity_master_key(&seed, network, Some(account))
             .map_err(|e| e.to_string())?
             .private_key;
-        let signer: Arc<dyn CoreSparkSigner> =
+        let signing_adapter =
             Arc::new(SparkSignerAdapter::new(signer).with_leaf_key_override_store(db.clone()));
+        let signer: Arc<dyn CoreSparkSigner> = signing_adapter.clone();
         let identity = signer
             .get_identity_public_key()
             .await
@@ -401,6 +415,7 @@ impl SparkService {
             wallet,
             identity_secret,
             raw_signer,
+            signing_adapter,
             network,
             identity,
             operator_pool,
@@ -473,6 +488,302 @@ impl SparkService {
             .await
             .map(|leaves| leaves.into_iter().map(|leaf| leaf.value).collect())
             .map_err(|e| e.to_string())
+    }
+
+    /// Drop leaves the wallet must not spend, transfer or split: the leaf a deposit's key came from
+    /// (`spark_leaf_key_held_under`). A transfer rewrites the operator keyshare row both leaves sign
+    /// with, which strands the other one; those leaves are written off or exited on chain later.
+    async fn retain_spendable(&self, leaves: &mut Vec<TreeNode>) -> Result<(), String> {
+        let reserved = self.db.spark_held_under_leaf_ids().await?;
+        if !reserved.is_empty() {
+            leaves.retain(|leaf| !reserved.contains(&leaf.id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Look up a node in the operators' own records: their view is what decides whether a leaf is
+    /// claimable, keyable, or already taken.
+    async fn operator_node(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<::spark::operator::rpc::spark::TreeNode>, String> {
+        use ::spark::operator::rpc::spark::{
+            query_nodes_request::Source, QueryNodesRequest, TreeNodeIds,
+        };
+        let request = QueryNodesRequest {
+            source: Some(Source::NodeIds(TreeNodeIds {
+                node_ids: vec![node_id.to_string()],
+            })),
+            network: self.network.to_proto_network() as i32,
+            ..Default::default()
+        };
+        let response = if let Some(pool) = &self.private_pool {
+            pool.get_coordinator().client.query_ssp_nodes(request).await
+        } else {
+            self.operator_pool
+                .get_coordinator()
+                .client
+                .query_nodes(request)
+                .await
+        }
+        .map_err(|e| format!("query node {node_id}: {e}"))?;
+        Ok(response.nodes.get(node_id).cloned())
+    }
+
+    /// Claims an on-chain deposit whose address is the on-chain form of a leaf this wallet already
+    /// holds, and registers the claimed leaf's signing key as that leaf's key.
+    ///
+    /// Why this exists: the operator's tree preparation registers one deposit address per prepared
+    /// node, so such an address's keyshare and owner signing key are a live leaf's. A confirmed
+    /// UTXO paying to it can legitimately back a new tree - the operator validates the address row,
+    /// its owner and the confirmation - but the claim produces a node with a fresh id while the key
+    /// that signs it stays the existing leaf's. A wallet signs for a leaf by resolving its node id,
+    /// so without the registration the claim would produce a leaf we cannot spend, which is the
+    /// whole point of the claim.
+    ///
+    /// The held-under leaf is retired before its key is reused: if it is still AVAILABLE the claim
+    /// first splits it into children on fresh keyshares, which spends it out of every selection
+    /// pool - ours and the SDK's internal ones - without touching its keyshare row. A SPLITTED row
+    /// can never move again (only a transfer rewrites it, and a SPLITTED node cannot be
+    /// transferred), so from the moment the claimed leaf exists it is alone on its keyshare; the
+    /// reservation written here is a backstop, not the protection.
+    ///
+    /// Refuses, before signing anything, unless: the operator's record of `held_under_leaf_id` is
+    /// this wallet's node on this network with a status that cannot still rewrite its keyshare row;
+    /// the deposit pays exactly that node's output script; and the key material combines with the
+    /// operator's keyshare to that node's verifying key - the same arithmetic the SDK uses to
+    /// decide ownership, which no purely local comparison can prove.
+    ///
+    /// The whole call runs under the liquidity lock, which every outbound path holds while it
+    /// selects leaves. The operator names a claimed root after the deposit address row's node id
+    /// when that id is set: given one as `expected_new_leaf_id`, the key is registered before the
+    /// claim, leaving no window in which the claimed leaf is selectable and unkeyed. A mismatch
+    /// between expected and assigned is a warning, not an error: the claim cannot be undone, and
+    /// every claimed leaf is registered before this returns Ok.
+    pub async fn claim_deposit_held_under(
+        &self,
+        transaction_hex: &str,
+        vout: u32,
+        held_under_leaf_id: &str,
+        expected_new_leaf_id: Option<&str>,
+    ) -> Result<(Vec<ClaimedDepositLeaf>, Vec<String>), String> {
+        // Every spend path - ours, and the SDK's, which selects leaves inside `wallet.transfer` -
+        // holds this lock while it picks and sends. Claiming under it means no settlement can pick
+        // the held-under leaf while its key and reservation are half-written.
+        let _liquidity = self.liquidity_lock.lock().await;
+
+        let bytes = hex::decode(transaction_hex).map_err(|e| format!("transaction hex: {e}"))?;
+        let tx: Transaction = deserialize(&bytes).map_err(|e| format!("transaction: {e}"))?;
+        // The operators key their records by the canonical lowercase form; a non-canonical id would
+        // make the lookups below miss and pre-register a key under a string never used.
+        let held_under_id = canonical_leaf_id(held_under_leaf_id, "held under leaf id")?;
+        let held_under = held_under_id
+            .parse::<TreeNodeId>()
+            .map_err(|e| format!("held under leaf id: {e}"))?;
+        let expected = match expected_new_leaf_id {
+            Some(id) => {
+                let id = canonical_leaf_id(id, "expected new leaf id")?;
+                if id == held_under_id {
+                    return Err(
+                        "expected new leaf id must differ from the held-under leaf".to_string()
+                    );
+                }
+                // A mistyped id that names one of our live leaves would silently re-key that leaf.
+                if self.operator_node(&id).await?.is_some() {
+                    return Err(format!("expected new leaf id {id} already names a node"));
+                }
+                Some(id)
+            }
+            None => None,
+        };
+        let deposit_output = tx
+            .output
+            .get(vout as usize)
+            .ok_or_else(|| format!("vout {vout}: transaction has no such output"))?;
+
+        let mut node = self.operator_node(&held_under_id).await?.ok_or_else(|| {
+            format!("held under leaf {held_under_id} is not readable from the operator")
+        })?;
+        if node.owner_identity_public_key != self.identity.serialize()
+            || node.network != self.network.to_proto_network() as i32
+        {
+            return Err(format!(
+                "held under leaf {held_under_id} is not this wallet's"
+            ));
+        }
+
+        // Retire the held-under leaf before its key is reused. The split spends it into children on
+        // fresh keyshares and sends no key-tweak for its row; the claimed leaf then has that row to
+        // itself from the moment it exists, and no pool - ours or the SDK's - can spend H at all.
+        if node.status == "AVAILABLE" {
+            let floor = self.minimum_split_child_sats.max(1);
+            if node.value < floor.saturating_mul(2) {
+                return Err(format!(
+                    "held under leaf {held_under_id} holds {} sats, too little to split into two children at the current floor of {floor}; lower the floor or retire it by hand",
+                    node.value
+                ));
+            }
+            let parent = self
+                .wallet
+                .list_leaves()
+                .await
+                .map_err(|e| e.to_string())?
+                .available
+                .into_iter()
+                .find(|leaf| leaf.id.to_string() == held_under_id)
+                .ok_or_else(|| {
+                    format!("held under leaf {held_under_id} is not available locally to split")
+                })
+                .and_then(wallet_leaf_to_tree_node)?;
+            tracing::info!(
+                held_under = %held_under_id,
+                value = node.value,
+                "retiring the held-under leaf into a split before reusing its key"
+            );
+            self.execute_leaf_split(&parent, vec![node.value - floor, floor])
+                .await?;
+            node = self.operator_node(&held_under_id).await?.ok_or_else(|| {
+                format!("held under leaf {held_under_id} disappeared during its split")
+            })?;
+        }
+        // A *_LOCKED or CREATING status means something can still move the keyshare row; a
+        // SPLITTED node cannot be transferred, so its row is now immutable.
+        if node.status != "SPLITTED" {
+            return Err(format!(
+                "held under leaf {held_under_id} has status {}, which may still move its keyshare",
+                node.status
+            ));
+        }
+        let verifying_public_key =
+            bitcoin::secp256k1::PublicKey::from_slice(&node.verifying_public_key)
+                .map_err(|e| format!("held under leaf {held_under_id} verifying key: {e}"))?;
+        let held_node_tx: Transaction = deserialize(&node.node_tx)
+            .map_err(|e| format!("held under leaf {held_under_id} node tx: {e}"))?;
+        let held_output = held_node_tx
+            .output
+            .first()
+            .ok_or_else(|| format!("held under leaf {held_under_id} has no output"))?;
+        if held_output.script_pubkey != deposit_output.script_pubkey {
+            return Err(format!(
+                "deposit {}:{} pays {}, which is not the address of leaf {held_under_id} ({})",
+                tx.compute_txid(),
+                vout,
+                deposit_output.script_pubkey,
+                held_output.script_pubkey,
+            ));
+        }
+
+        // The key the held-under leaf signs with: its stored signing key when it has one (a split
+        // child's key is a random override, not what its id derives to), the derived key otherwise.
+        let key_material = match self.db.spark_leaf_key_override(&held_under_id).await? {
+            Some(material) => material,
+            None => self
+                .raw_signer
+                .encrypted_key_for_leaf(&held_under)
+                .map_err(|e| format!("leaf key for {held_under_id}: {e}"))?,
+        };
+        // Prove the key against the operator's own arithmetic - our key plus their keyshare must be
+        // the node's verifying key, the SDK's ownership rule. This also rejects a row a transfer
+        // has already tweaked, which nothing local could reveal.
+        let keyshare = node.signing_keyshare.as_ref().ok_or_else(|| {
+            format!("held under leaf {held_under_id} has no keyshare in the operator record")
+        })?;
+        let keyshare_public_key =
+            bitcoin::secp256k1::PublicKey::from_slice(&keyshare.public_key)
+                .map_err(|e| format!("held under leaf {held_under_id} keyshare key: {e}"))?;
+        let material_public_key = self
+            .raw_signer
+            .public_key_from_secret(&SecretSource::new_encrypted(key_material.clone()))
+            .await
+            .map_err(|e| format!("leaf key material for {held_under_id}: {e}"))?;
+        if material_public_key
+            .combine(&keyshare_public_key)
+            .map_err(|e| format!("combine leaf key with keyshare: {e}"))?
+            != verifying_public_key
+        {
+            return Err(format!(
+                "key material for leaf {held_under_id} does not combine with the operator keyshare to the node's verifying key"
+            ));
+        }
+        // The SDK signs for the held-under leaf with exactly this key; keep it as the reference the
+        // claimed leaves are checked against.
+        let held_public_key = self
+            .signing_adapter
+            .get_public_key_for_leaf(&held_under)
+            .await
+            .map_err(|e| format!("held under leaf {held_under_id} signing key: {e}"))?;
+        if held_public_key != material_public_key {
+            return Err(format!(
+                "key material for leaf {held_under_id} is not the key its signer resolves"
+            ));
+        }
+
+        // Backstop, and the record of why this leaf is gone from the float: the reservation.
+        self.db
+            .reserve_spark_leaf(&held_under_id, "deposit-claim")
+            .await
+            .map_err(|e| format!("reserve held under leaf {held_under_id}: {e}"))?;
+
+        if let Some(expected) = &expected {
+            self.db
+                .set_spark_leaf_key_held_under(expected, &held_under_id, &key_material)
+                .await
+                .map_err(|e| format!("pre-register leaf key for {expected}: {e}"))?;
+        }
+
+        let claimed = self
+            .wallet
+            .claim_deposit_direct(tx, vout, held_under, verifying_public_key)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        // Register every claimed leaf first: the claim cannot be undone by a retry, so a later
+        // verification error must never leave an earlier leaf unkeyed.
+        for leaf in &claimed {
+            self.db
+                .set_spark_leaf_key_held_under(&leaf.id.to_string(), &held_under_id, &key_material)
+                .await
+                .map_err(|e| format!("register leaf key for {}: {e}", leaf.id))?;
+        }
+        let mut warnings = Vec::new();
+        let mut result = Vec::with_capacity(claimed.len());
+        for leaf in &claimed {
+            let leaf_id = leaf.id.to_string();
+            let claimed_public_key = self
+                .signing_adapter
+                .get_public_key_for_leaf(&leaf.id)
+                .await
+                .map_err(|e| format!("claimed leaf {leaf_id} signing key: {e}"))?;
+            if claimed_public_key != held_public_key {
+                return Err(format!(
+                    "claimed leaf {leaf_id} does not resolve to the held-under leaf's signing key"
+                ));
+            }
+            if let Some(expected) = &expected {
+                if &leaf_id != expected {
+                    warnings.push(format!(
+                        "claimed leaf {leaf_id} is not the pre-registered {expected}; its key is registered and spendable, but the pre-registration for {expected} is stale"
+                    ));
+                    tracing::error!(
+                        claimed = %leaf_id,
+                        expected = %expected,
+                        "the operator did not name the claimed root after the deposit address row"
+                    );
+                }
+            }
+            result.push(ClaimedDepositLeaf {
+                leaf_id,
+                held_under_leaf_id: held_under_id.clone(),
+                value: leaf.value,
+            });
+        }
+        tracing::info!(
+            claimed = result.len(),
+            held_under = %held_under_id,
+            sats = result.iter().map(|leaf| leaf.value).sum::<u64>(),
+            "claimed on-chain deposit into a leaf key this wallet already holds"
+        );
+        Ok((result, warnings))
     }
 
     pub async fn static_deposit_address(
@@ -636,7 +947,7 @@ impl SparkService {
         use prost::Message;
         self.wallet.sync().await.map_err(|e| e.to_string())?;
         self.ensure_exact_liquidity(quote.credit).await?;
-        let leaves = self
+        let mut leaves = self
             .wallet
             .list_leaves()
             .await
@@ -645,6 +956,7 @@ impl SparkService {
             .into_iter()
             .map(wallet_leaf_to_tree_node)
             .collect::<Result<Vec<_>, _>>()?;
+        self.retain_spendable(&mut leaves).await?;
         let selected =
             select_leaves_by_exact_amounts(&leaves, &[quote.credit]).map_err(|e| e.to_string())?;
         let tweaks = ::spark::utils::leaf_key_tweak::with_node_id_keys(selected);
@@ -1043,6 +1355,7 @@ impl SparkService {
             .into_iter()
             .map(wallet_leaf_to_tree_node)
             .collect::<Result<Vec<_>, _>>()?;
+        self.retain_spendable(&mut available).await?;
         available.sort_by(|a, b| a.value.cmp(&b.value).then_with(|| a.id.cmp(&b.id)));
         let selected = select_receive_leaves(&available, amount_sats)
             .map_err(|e| self.liquidity_error(e.to_string()))?;
@@ -1284,6 +1597,7 @@ impl SparkService {
                 .into_iter()
                 .map(wallet_leaf_to_tree_node)
                 .collect::<Result<Vec<_>, _>>()?;
+            self.retain_spendable(&mut available).await?;
             available.sort_by(|a, b| a.value.cmp(&b.value).then_with(|| a.id.cmp(&b.id)));
             if select_receive_leaves(&available, amount_sats).is_ok() {
                 return Ok(());
@@ -1310,6 +1624,7 @@ impl SparkService {
                 .into_iter()
                 .map(wallet_leaf_to_tree_node)
                 .collect::<Result<Vec<_>, _>>()?;
+            self.retain_spendable(&mut available).await?;
             available.sort_by(|a, b| a.value.cmp(&b.value).then_with(|| a.id.cmp(&b.id)));
             if select_leaves_by_exact_amounts(&available, amounts).is_ok() {
                 return Ok(());
@@ -1917,6 +2232,14 @@ fn plan_denomination_split<L: LeafLike + Clone>(
             (change >= minimum_child_sats).then_some((parent, missing, change))
         })
         .min_by_key(|(parent, _, change)| (*change, parent.leaf_value()))
+}
+
+/// The canonical form of a node id: lowercase hyphenated uuid, which is exactly how the operators
+/// key their records and how our own lookups match.
+fn canonical_leaf_id(value: &str, what: &str) -> Result<String, String> {
+    uuid::Uuid::parse_str(value.trim())
+        .map(|id| id.to_string())
+        .map_err(|e| format!("{what} {value:?} is not a node id: {e}"))
 }
 
 fn wallet_leaf_to_tree_node(leaf: WalletLeaf) -> Result<TreeNode, String> {

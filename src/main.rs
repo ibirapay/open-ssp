@@ -153,6 +153,17 @@ struct ClaimDepositRequest {
     vout: u32,
 }
 
+#[derive(Deserialize)]
+struct ClaimDepositHeldUnderRequest {
+    transaction_hex: String,
+    vout: u32,
+    held_under_leaf_id: String,
+    /// The node id the operator will name the claimed root after: the `node_id` recorded on the
+    /// deposit address row. Given one, the signing key is registered before the claim.
+    #[serde(default)]
+    expected_new_leaf_id: Option<String>,
+}
+
 async fn spark_claim_deposit(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -172,6 +183,55 @@ async fn spark_claim_deposit(
         Ok(values) => (
             StatusCode::OK,
             Json(serde_json::json!({"ok": true, "leaf_values": values})),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": error})),
+        ),
+    }
+}
+
+/// Claims a confirmed on-chain deposit whose address is the on-chain form of a leaf the SSP
+/// already holds (an address the operator's tree preparation registered for a live leaf), and
+/// registers the claimed leaf's key so the float can actually spend it.
+async fn spark_claim_deposit_held_under(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ClaimDepositHeldUnderRequest>,
+) -> impl IntoResponse {
+    if !admin_authorized(&state.config, &headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthorized"})),
+        );
+    }
+    match state
+        .spark
+        .claim_deposit_held_under(
+            &request.transaction_hex,
+            request.vout,
+            &request.held_under_leaf_id,
+            request.expected_new_leaf_id.as_deref(),
+        )
+        .await
+    {
+        // Ok always means every claimed leaf is registered and resolves to the held-under leaf's
+        // key; warnings report anomalies (an expected id the operator did not use) on a claim that
+        // is done and cannot be undone.
+        Ok((leaves, warnings)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "leaves": leaves
+                    .iter()
+                    .map(|leaf| serde_json::json!({
+                        "leaf_id": leaf.leaf_id,
+                        "held_under_leaf_id": leaf.held_under_leaf_id,
+                        "value": leaf.value,
+                    }))
+                    .collect::<Vec<_>>(),
+                "warnings": warnings,
+            })),
         ),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -553,6 +613,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .route("/admin/settlements/reconcile", post(reconcile_settlement))
         .route("/admin/spark/deposit-address", post(spark_deposit_address))
         .route("/admin/spark/claim-deposit", post(spark_claim_deposit))
+        .route(
+            "/admin/spark/claim-deposit-held-under",
+            post(spark_claim_deposit_held_under),
+        )
         .route("/admin/withdrawals/bump-fee", post(bump_withdrawal))
         // Both schema endpoints the SDK uses:
         // default "graphql/spark/2025-03-19", LOCAL override "graphql/spark/rc".

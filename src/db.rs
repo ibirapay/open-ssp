@@ -151,6 +151,17 @@ impl Db {
                key_material BLOB NOT NULL,
                created_at TEXT NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS spark_leaf_key_held_under(
+               node_id TEXT PRIMARY KEY,
+               held_under_node_id TEXT NOT NULL,
+               key_material BLOB NOT NULL,
+               created_at TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS spark_reserved_leaves(
+               node_id TEXT PRIMARY KEY,
+               reason TEXT NOT NULL,
+               created_at TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS spark_pending_split_keys(
                operation_id TEXT PRIMARY KEY,
                parent_node_id TEXT NOT NULL,
@@ -1243,11 +1254,18 @@ impl Db {
         .await
     }
 
+    /// The signing key registered for `node_id` outside its own derivation, if any: either a
+    /// child key produced by one of our splits, or a key this wallet holds under another node id
+    /// (see `set_spark_leaf_key_held_under`). A split override wins if both exist.
     pub async fn spark_leaf_key_override(&self, node_id: &str) -> Result<Option<Vec<u8>>, String> {
         let node_id = node_id.to_string();
         self.with(move |c| {
             c.query_row(
-                "SELECT key_material FROM spark_leaf_key_overrides WHERE node_id=?1",
+                "SELECT key_material FROM (
+                    SELECT key_material, 0 AS priority FROM spark_leaf_key_overrides WHERE node_id=?1
+                    UNION ALL
+                    SELECT key_material, 1 AS priority FROM spark_leaf_key_held_under WHERE node_id=?1
+                 ) ORDER BY priority LIMIT 1",
                 (&node_id,),
                 |row| row.get(0),
             )
@@ -1256,6 +1274,78 @@ impl Db {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),
                 error => Err(error),
             })
+        })
+        .await
+    }
+
+    /// The leaf ids excluded from spending: held-under sides of deposit claims, and anything
+    /// explicitly reserved. Those leaves share an operator keyshare row with another leaf, and a
+    /// transfer rewrites that row in place, which strands the other one: callers that spend,
+    /// transfer or split leaves must exclude them.
+    pub async fn spark_held_under_leaf_ids(&self) -> Result<Vec<String>, String> {
+        self.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT held_under_node_id FROM spark_leaf_key_held_under
+                 UNION
+                 SELECT node_id FROM spark_reserved_leaves",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })
+        .await
+    }
+
+    /// Excludes a leaf from spending by the wallet's own paths, with a reason. Used before a
+    /// deposit claim so the held-under leaf cannot be selected while the claim is in flight, and
+    /// kept afterwards: the row is released by hand (or made moot by spending the leaf in a split,
+    /// which replaces it with children on fresh keyshares).
+    pub async fn reserve_spark_leaf(&self, node_id: &str, reason: &str) -> Result<(), String> {
+        let node_id = node_id.to_string();
+        let reason = reason.to_string();
+        self.with(move |c| {
+            c.execute(
+                "INSERT INTO spark_reserved_leaves(node_id,reason,created_at) VALUES(?1,?2,?3)
+                 ON CONFLICT(node_id) DO NOTHING",
+                rusqlite::params![node_id, reason, chrono::Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Registers the signing key of `node_id` as one this wallet already holds under
+    /// `held_under_node_id`.
+    ///
+    /// A leaf's signing key is resolved by node id, so a leaf whose key lives under a different id
+    /// is unspendable until something says so: claiming an on-chain deposit whose address was
+    /// registered for an existing leaf produces a node with its own id from the operator, while the
+    /// key that signs it stays that leaf's. `key_material` is the ECIES ciphertext of that key —
+    /// the stored split override for a split child, or what
+    /// `DefaultSigner::encrypted_key_for_leaf` derives for a leaf that never went through a split;
+    /// the signer decrypts it with the same identity key it used to encrypt it.
+    pub async fn set_spark_leaf_key_held_under(
+        &self,
+        node_id: &str,
+        held_under_node_id: &str,
+        key_material: &[u8],
+    ) -> Result<(), String> {
+        let node_id = node_id.to_string();
+        let held_under_node_id = held_under_node_id.to_string();
+        let key_material = key_material.to_vec();
+        self.with(move |c| {
+            c.execute(
+                "INSERT INTO spark_leaf_key_held_under(node_id,held_under_node_id,key_material,created_at)
+                 VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                   held_under_node_id=excluded.held_under_node_id,key_material=excluded.key_material",
+                rusqlite::params![
+                    node_id,
+                    held_under_node_id,
+                    key_material,
+                    chrono::Utc::now().to_rfc3339()
+                ],
+            )?;
+            Ok(())
         })
         .await
     }
@@ -1270,6 +1360,10 @@ impl Db {
             for node_id in node_ids {
                 tx.execute(
                     "DELETE FROM spark_leaf_key_overrides WHERE node_id=?1",
+                    (&node_id,),
+                )?;
+                tx.execute(
+                    "DELETE FROM spark_leaf_key_held_under WHERE node_id=?1",
                     (&node_id,),
                 )?;
             }
@@ -2134,6 +2228,91 @@ mod tests {
                 .unwrap(),
             Some(vec![vec![9], vec![10]])
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A reserved leaf is excluded from spending whether or not a claim ever completed, reserving it
+    /// twice does not fail or duplicate, and the reservation survives a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reserved_leaves_are_listed_once_and_survive_restart() {
+        let (db, dir) = test_db();
+        db.reserve_spark_leaf("held-one", "deposit-claim")
+            .await
+            .unwrap();
+        db.reserve_spark_leaf("held-one", "deposit-claim")
+            .await
+            .unwrap();
+        db.set_spark_leaf_key_held_under("claimed", "held-two", b"encrypted")
+            .await
+            .unwrap();
+        let mut reserved = db.spark_held_under_leaf_ids().await.unwrap();
+        reserved.sort();
+        assert_eq!(
+            reserved,
+            vec!["held-one".to_string(), "held-two".to_string()]
+        );
+        drop(db);
+        let db = Db::open(dir.to_str().unwrap()).unwrap();
+        assert_eq!(db.spark_held_under_leaf_ids().await.unwrap().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A deposit whose address the operator had registered for a live leaf is claimed into a node of
+    /// its own while its key stays that leaf's, so the new node id has to resolve to the registered
+    /// key. A split override of the same id is the newer fact about the leaf and wins.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_under_leaf_key_is_resolved_preceded_and_retired() {
+        let (db, dir) = test_db();
+        db.set_spark_leaf_key_held_under("claimed", "held-under", b"encrypted-held-under")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.spark_leaf_key_override("claimed").await.unwrap(),
+            Some(b"encrypted-held-under".to_vec())
+        );
+
+        // A retried claim replaces the registration instead of duplicating it.
+        db.set_spark_leaf_key_held_under("claimed", "held-under", b"encrypted-again")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.spark_leaf_key_override("claimed").await.unwrap(),
+            Some(b"encrypted-again".to_vec())
+        );
+
+        // Splitting the claimed leaf binds a child key for its id: that key is what the leaf is
+        // signed with from then on.
+        db.get_or_insert_spark_split(&SparkSplitOperation {
+            operation_id: "split".to_string(),
+            parent_node_id: "claimed".to_string(),
+            parent_value_sats: 1_000,
+            child_values_sats: vec![1_000],
+            plan: vec![1],
+            status: "SUBMITTED".to_string(),
+            child_node_ids: Vec::new(),
+            last_error: None,
+        })
+        .await
+        .unwrap();
+        db.put_pending_spark_split_keys("split", "claimed", &[b"encrypted-child".to_vec()])
+            .await
+            .unwrap();
+        db.bind_pending_spark_split_keys("split", &["claimed".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            db.spark_leaf_key_override("claimed").await.unwrap(),
+            Some(b"encrypted-child".to_vec())
+        );
+
+        // Retiring the id drops both kinds of registration, and survives a restart.
+        db.retire_spark_leaf_keys(&["claimed".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(db.spark_leaf_key_override("claimed").await.unwrap(), None);
+        drop(db);
+        let db = Db::open(dir.to_str().unwrap()).unwrap();
+        assert_eq!(db.spark_leaf_key_override("claimed").await.unwrap(), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

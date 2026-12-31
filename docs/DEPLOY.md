@@ -26,7 +26,6 @@ The SSP calls existing operator consensus code through this RPC.
 | `SSP_DATA_DIR` | SQLite directory; use persistent storage |
 | `SPARK_MNEMONIC_FILE` | Persistent BIP39 mnemonic path |
 | `SPARK_MNEMONIC_REQUIRED` | Set to `1` after the wallet file exists |
-| `SSP_ACCOUNT_NUMBER` | BIP32 account of the Spark keys; unset keeps regtest 0 and every other network 1 (the SSP identity and leaf keys depend on it) |
 | `SSP_IDENTITY_PUBKEY` | Optional guard for the identity derived from the mnemonic |
 | `SO_HOSTS` | Ordered, comma-separated operator gRPC addresses |
 | `SO_IDENTITY_PUBKEYS` | Ordered operator identity keys; must match `SO_HOSTS` |
@@ -47,15 +46,12 @@ The SSP calls existing operator consensus code through this RPC.
 | `LDK_NODE_BITCOIND_RESCAN_FROM_HEIGHT` | Optional first-start wallet scan height; unset checkpoints at the current tip |
 | `LDK_GRPC_ADDR` | `ldk-server` gRPC address without a URL scheme |
 | `LDK_MACAROON` | Hex `ldk-server` macaroon; use this or `LDK_MACAROON_FILE` |
-| `LDK_MACAROON_FILE` | Mounted `ldk-server` macaroon file (`<network_dir>/macaroons/admin.macaroon`) |
+| `LDK_MACAROON_FILE` | Mounted `ldk-server` macaroon file, such as `<network>/macaroons/admin.macaroon` |
 | `LDK_TLS_CERT_FILE` | Mounted `ldk-server` TLS certificate |
 | `SSP_SWAP_FEE_SATS` | Flat leaf-swap fee |
 | `SSP_INSTANT_MAX_OUTSTANDING_SATS` | Maximum pending instant credit; default `0` disables new advances |
 | `SSP_INSTANT_MAX_DEPOSIT_SATS` | Maximum Bitcoin value per instant deposit; default `0` disables new advances |
 | `MAX_SWAP_TOTAL_SATS` | Maximum value accepted by one swap; `0` removes the cap |
-| `SSP_RESERVE_SATS` | Liquidity reserve: below this much usable Lightning outbound capacity (summed over usable channels, read at most every 10 s) the SSP refuses `lightning_send_fee_estimate` with `LIQUIDITY_RESERVED` for wallets outside the priority set. Default `0` is off. If the capacity cannot be read the send is accepted |
-| `SSP_ENTITLEMENTS_URL` | Feed that lists the priority wallets (`GET`, answers `{"identities": ["<66 hex>", ...]}`), polled every 30 s; a failed poll keeps the last list. Empty means nobody has priority |
-| `SSP_ENTITLEMENTS_TOKEN_FILE` | File with the feed's bearer token; required when the URL is set (the SSP will not start without it) |
 | `SSP_CORS_ORIGINS` | Optional comma-separated browser origins |
 | `RUST_LOG` | Optional tracing filter; use `info` unless more detail is needed |
 

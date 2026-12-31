@@ -222,7 +222,7 @@ impl LdkClient {
                 if config.ldk_grpc_addr.is_empty() {
                     return Err("LDK_GRPC_ADDR unset".into());
                 }
-                // ldk-server stores the macaroon as hex text (not raw bytes like the old API key).
+                // ldk-server writes macaroons as hex text, unlike the raw-byte API key.
                 let macaroon = if !config.ldk_macaroon.is_empty() {
                     config.ldk_macaroon.trim().to_string()
                 } else if !config.ldk_macaroon_file.is_empty() {
@@ -247,33 +247,6 @@ impl LdkClient {
                 .map_err(|_| "get_node_info timed out")?
                 .map_err(|e| e.to_string())?;
                 Ok((Self::Server(Arc::new(client)), info.node_id))
-            }
-        }
-    }
-
-    /// Spendable Lightning outbound over the usable channels, in msat (the liquidity reserve compares this with its floor).
-    pub async fn outbound_capacity_msat(&self) -> Result<u64, String> {
-        match self {
-            Self::Server(client) => {
-                let channels = client
-                    .list_channels(ListChannelsRequest {})
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .channels;
-                Ok(channels
-                    .iter()
-                    .filter(|c| c.is_usable)
-                    .fold(0u64, |sum, c| sum.saturating_add(c.outbound_capacity_msat)))
-            }
-            Self::Embedded(node) => {
-                node.call(|node| {
-                    Ok(node
-                        .list_channels()
-                        .iter()
-                        .filter(|c| c.is_usable)
-                        .fold(0u64, |sum, c| sum.saturating_add(c.outbound_capacity_msat)))
-                })
-                .await
             }
         }
     }

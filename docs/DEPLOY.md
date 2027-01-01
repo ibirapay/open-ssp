@@ -33,7 +33,7 @@ The SSP calls existing operator consensus code through this RPC.
 | `SO_CERT_FILES` | Empty for public trust, or one ordered certificate file per operator |
 | `SSP_OPERATOR_HOSTS` | Optional ordered, comma-separated SSP-private operator gRPC addresses; enables just-in-time leaf splitting |
 | `SSP_OPERATOR_CERT_FILES` | Empty for public trust, or one ordered certificate file per SSP-private operator endpoint |
-| `SSP_MIN_SPLIT_CHILD_SATS` | Local minimum split-child value (default `330`, the standard P2TR relay dust floor) |
+| `SSP_MIN_SPLIT_CHILD_SATS` | Local minimum split-child value (default `1`, no floor; `0` disables splitting. A floor like `330` makes the SSP refuse wallet swaps into small leaves) |
 | `SSP_FROST_THRESHOLD` | Spark wallet signing threshold |
 | `SPARK_ADMIN_TOKEN` | Bearer token for the liquidity endpoints |
 | `LDK_BACKEND` | `server` (default) or `embedded`; see [embedded configuration](../README.md#lightning-backend) |

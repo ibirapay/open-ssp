@@ -148,7 +148,7 @@ impl Config {
             so_cert_files: get("SO_CERT_FILES", ""),
             ssp_operator_hosts: get("SSP_OPERATOR_HOSTS", ""),
             ssp_operator_cert_files: get("SSP_OPERATOR_CERT_FILES", ""),
-            ssp_min_split_child_sats: parsed("SSP_MIN_SPLIT_CHILD_SATS", 330)?,
+            ssp_min_split_child_sats: parsed("SSP_MIN_SPLIT_CHILD_SATS", 1)?,
             // A missing token fails closed unless SPARK_ADMIN_ALLOW_NO_AUTH=1
             // is explicit.
             spark_admin_token: std::env::var("SPARK_ADMIN_TOKEN")
